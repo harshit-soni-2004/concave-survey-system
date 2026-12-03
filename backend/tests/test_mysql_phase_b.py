@@ -198,12 +198,16 @@ def test_mysql_concurrent_completions_with_row_lock():
     db.close()
 
     results = []
+    barrier = threading.Barrier(2)
 
     def try_complete(resp_id):
         sess = SessionLocal()
-        status_res, reason = complete_survey_with_lock(resp_id, sess)
-        results.append(status_res)
-        sess.close()
+        try:
+            barrier.wait(timeout=10)
+            status_res, reason = complete_survey_with_lock(resp_id, sess)
+            results.append(status_res)
+        finally:
+            sess.close()
 
     t1 = threading.Thread(target=try_complete, args=(r1_id,))
     t2 = threading.Thread(target=try_complete, args=(r2_id,))
