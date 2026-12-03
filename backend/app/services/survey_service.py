@@ -1,5 +1,6 @@
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy import func
 from app.models.survey import Survey
@@ -141,10 +142,31 @@ def complete_survey_with_lock(respondent_id: str, db: Session) -> Tuple[str, Opt
     if not resp:
         return "TERMINATED", "Respondent not found"
 
-    # Lock survey row
-    survey = db.query(Survey).filter(Survey.id == resp.survey_id).with_for_update().first()
+    # Lock survey row; populate_existing refreshes state if already in session identity map
+    survey = (
+        db.query(Survey)
+        .populate_existing()
+        .filter(Survey.id == resp.survey_id)
+        .with_for_update()
+        .first()
+    )
     if not survey:
         return "TERMINATED", "Survey not found"
+
+    # Lock/refresh respondent row as well to prevent concurrent duplicate completion
+    resp = (
+        db.query(Respondent)
+        .populate_existing()
+        .filter(Respondent.id == respondent_id)
+        .with_for_update()
+        .first()
+    )
+    if not resp:
+        return "TERMINATED", "Respondent not found"
+    if resp.status == "COMPLETED":
+        return "COMPLETED", None
+    if resp.status == "TERMINATED":
+        return "TERMINATED", resp.termination_reason
 
     now = datetime.utcnow()
 
@@ -155,11 +177,47 @@ def complete_survey_with_lock(respondent_id: str, db: Session) -> Tuple[str, Opt
         db.commit()
         return "COMPLETED", None
 
-    # 1. Total survey target capacity check
-    completed_count = db.query(func.count(Respondent.id))\
-        .filter(Respondent.survey_id == survey.id, Respondent.status == "COMPLETED", Respondent.is_test == False)\
-        .scalar() or 0
+    # Reject if another concurrent transaction already closed the survey
+    if survey.status != "LIVE":
+        reason = "Target full" if survey.closed_reason == "TARGET" else "Survey is closed"
+        q_id = "TARGET" if survey.closed_reason == "TARGET" else "SURVEY_CLOSED"
+        resp.status = "TERMINATED"
+        resp.termination_reason = reason
+        db.add(
+            RespondentTermination(
+                respondent_id=resp.id,
+                question_id=q_id,
+                reason=reason,
+                created_at=now,
+            )
+        )
+        db.commit()
+        return "TERMINATED", reason
 
+    # Read committed completion/quota counts in a fresh snapshot started AFTER acquiring
+    # the Survey FOR UPDATE lock so MySQL REPEATABLE READ does not return stale MVCC counts
+    # from earlier queries in `db`. (Skip for SQLite StaticPool in unit tests.)
+    bind = db.get_bind()
+    use_fresh_snapshot = isinstance(bind, Engine) and bind.dialect.name != "sqlite"
+    read_db = Session(bind=bind) if use_fresh_snapshot else db
+    try:
+        completed_count = (
+            read_db.query(func.count(Respondent.id))
+            .filter(
+                Respondent.survey_id == survey.id,
+                Respondent.status == "COMPLETED",
+                Respondent.is_test == False,
+            )
+            .scalar()
+            or 0
+        )
+        survey_quotas = db.query(Quota).filter(Quota.survey_id == survey.id).all()
+        quota_counts = get_survey_quota_counts(survey.id, read_db) if survey_quotas else {}
+    finally:
+        if use_fresh_snapshot:
+            read_db.close()
+
+    # 1. Total survey target capacity check
     if survey.target and survey.target > 0 and completed_count >= survey.target:
         resp.status = "TERMINATED"
         resp.termination_reason = "Target full"
@@ -185,9 +243,7 @@ def complete_survey_with_lock(respondent_id: str, db: Session) -> Tuple[str, Opt
     for uqid, uval in user_options:
         user_opts_map.setdefault(uqid, set()).add(uval)
 
-    survey_quotas = db.query(Quota).filter(Quota.survey_id == survey.id).all()
     if survey_quotas:
-        quota_counts = get_survey_quota_counts(survey.id, db)
         for q in survey_quotas:
             if not q.question_id_2:
                 if q.value in user_opts_map.get(q.question_id, set()):
