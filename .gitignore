@@ -54,7 +54,6 @@ Thumbs.db
 .env.*.local
 
 # Local scratch and temp
-docs/
 scratch/
 extracted_assessment.txt
 *.png

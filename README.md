@@ -137,6 +137,11 @@ Detailed ER diagram and user-flow specifications:
 - [User Flows Specification](design/user-flow.md)
 - [Bonus Schema Additions Specification](design/schema-changes.md)
 
+Engineering & architecture walkthrough documentation:
+- [Architecture & Core Workflows](docs/architecture-and-workflows.md) (System diagram, survey lifecycle, respondent/back-pruning flow, concurrency-safe row locking)
+- [FastAPI & API Layer Walkthrough](docs/fastapi-and-api-walkthrough.md) (Lifespan, `Depends` DB/RBAC chain, sync vs. async handlers, Pydantic v2, testing)
+- [Questionnaire DSL, Validator & Logic Engine](docs/dsl-and-logic-engine.md) (Two-pass parser/validator, condition AST, piping, rotations, quality flags & exports)
+
 ---
 
 ## 7. API Endpoints
